@@ -11,7 +11,8 @@ import type {
   Json,
   JsonObject,
   OciReflectionManifest,
-  SandboxResult
+  SandboxResult,
+  SandboxUsage
 } from "./types.ts";
 import { SANDBOX_BOOTSTRAP } from "./sandbox-prelude.ts";
 
@@ -24,17 +25,28 @@ const MAX_HOST_RPC_REQUEST_BYTES = positiveIntegerEnv(
   "OCI_JAVASCRIPT_MAX_HOST_RPC_REQUEST_BYTES",
   1024 * 1024
 );
-const MAX_HOST_RPC_CALLS = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_HOST_RPC_CALLS", 100);
+const MAX_HOST_RPC_CALLS = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_HOST_RPC_CALLS", 5000);
 const MAX_HOST_RPC_IN_FLIGHT = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_HOST_RPC_IN_FLIGHT", 4);
-const DEFAULT_TIMEOUT_SECONDS = 30;
+const MAX_HOST_RPC_QUEUED = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_HOST_RPC_QUEUED", 10000);
+const DEFAULT_TIMEOUT_SECONDS = positiveIntegerEnv("OCI_JAVASCRIPT_DEFAULT_TIMEOUT_SECONDS", 180);
 const MIN_TIMEOUT_SECONDS = 1;
-const MAX_TIMEOUT_SECONDS = 120;
+const MAX_TIMEOUT_SECONDS = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_TIMEOUT_SECONDS", 600);
+const MAX_SLEEP_MS = 30000;
+
+type RpcWaiter = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  timeout: NodeJS.Timeout;
+};
 
 type RpcRunState = {
   accepting: boolean;
   deadlineMs: number;
   inFlight: number;
+  peakInFlight: number;
+  queuedCalls: number;
   remainingCalls: number;
+  waiters: RpcWaiter[];
 };
 
 type SandboxApi = {
@@ -64,7 +76,10 @@ export async function runJavaScript(
     accepting: true,
     deadlineMs: Date.now() + timeoutMs,
     inFlight: 0,
-    remainingCalls: MAX_HOST_RPC_CALLS
+    peakInFlight: 0,
+    queuedCalls: 0,
+    remainingCalls: MAX_HOST_RPC_CALLS,
+    waiters: []
   };
   const output = {
     stdout: "",
@@ -100,7 +115,12 @@ export async function runJavaScript(
           return invokeHostRpc(options.hostRpc, rpcState, request);
         }),
         new ivm.ExternalCopy(options.stdin ?? "").copyInto(),
-        new ivm.ExternalCopy(options.reflectionManifest ?? { services: {} }).copyInto()
+        new ivm.ExternalCopy(options.reflectionManifest ?? { services: {} }).copyInto(),
+        new ivm.Reference(async (milliseconds: unknown) => {
+          const duration = normalizeSleepMs(milliseconds);
+          const remainingMs = remainingRunMs(rpcState);
+          await delay(Math.min(duration, remainingMs));
+        })
       ],
       {
         result: { reference: true },
@@ -144,7 +164,8 @@ export async function runJavaScript(
         stdout: output.stdout,
         stderr: output.stderr,
         exitCode: output.exceeded ? 1 : 0,
-        timedOut: false
+        timedOut: false,
+        usage: sandboxUsage(rpcState)
       };
     } catch (error) {
       rpcState.accepting = false;
@@ -160,11 +181,13 @@ export async function runJavaScript(
         stdout: output.stdout,
         stderr: output.stderr,
         exitCode: timedOut ? -1 : 1,
-        timedOut
+        timedOut,
+        usage: sandboxUsage(rpcState)
       };
     }
   } finally {
     rpcState.accepting = false;
+    rejectWaiters(rpcState, new Error("sandbox run deadline exceeded"));
     api?.drain.release();
     api?.encodeLastResult.release();
     api?.run.release();
@@ -203,18 +226,16 @@ async function invokeHostRpc(
     return rpcEnvelopeError("invalid OCI bridge request");
   }
 
+  if (request.operation === "runtime") {
+    return { ok: true, value: sandboxUsage(state) };
+  }
+
   if (!state.accepting || Date.now() > state.deadlineMs) {
     return rpcEnvelopeError("sandbox run deadline exceeded");
   }
   if (state.remainingCalls <= 0) {
     return rpcEnvelopeError(`OCI call limit exceeded (${MAX_HOST_RPC_CALLS})`);
   }
-  if (state.inFlight >= MAX_HOST_RPC_IN_FLIGHT) {
-    return rpcEnvelopeError(
-      `too many concurrent OCI calls (${MAX_HOST_RPC_IN_FLIGHT})`
-    );
-  }
-
   let requestBytes: number;
   try {
     requestBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
@@ -228,8 +249,10 @@ async function invokeHostRpc(
   }
 
   state.remainingCalls -= 1;
-  state.inFlight += 1;
+  let acquired = false;
   try {
+    await acquireRpcSlot(state);
+    acquired = true;
     const remainingMs = state.deadlineMs - Date.now();
     if (remainingMs <= 0) {
       throw new Error("sandbox run deadline exceeded");
@@ -244,8 +267,72 @@ async function invokeHostRpc(
   } catch (error) {
     return rpcEnvelopeError(formatError(error));
   } finally {
-    state.inFlight -= 1;
+    if (acquired) {
+      releaseRpcSlot(state);
+    }
   }
+}
+
+async function acquireRpcSlot(state: RpcRunState): Promise<void> {
+  if (!state.accepting || Date.now() >= state.deadlineMs) {
+    throw new Error("sandbox run deadline exceeded");
+  }
+  if (state.inFlight < MAX_HOST_RPC_IN_FLIGHT) {
+    state.inFlight += 1;
+    state.peakInFlight = Math.max(state.peakInFlight, state.inFlight);
+    return;
+  }
+  if (state.waiters.length >= MAX_HOST_RPC_QUEUED) {
+    throw new Error(`too many queued OCI calls (${MAX_HOST_RPC_QUEUED})`);
+  }
+
+  state.queuedCalls += 1;
+  const remainingMs = remainingRunMs(state);
+  await new Promise<void>((resolve, reject) => {
+    const waiter: RpcWaiter = {
+      resolve,
+      reject,
+      timeout: setTimeout(() => {
+        const index = state.waiters.indexOf(waiter);
+        if (index >= 0) {
+          state.waiters.splice(index, 1);
+        }
+        reject(new Error("sandbox run deadline exceeded"));
+      }, remainingMs)
+    };
+    state.waiters.push(waiter);
+  });
+}
+
+function releaseRpcSlot(state: RpcRunState): void {
+  const waiter = state.waiters.shift();
+  if (waiter && state.accepting && Date.now() < state.deadlineMs) {
+    clearTimeout(waiter.timeout);
+    waiter.resolve();
+    return;
+  }
+  if (waiter) {
+    clearTimeout(waiter.timeout);
+    waiter.reject(new Error("sandbox run deadline exceeded"));
+  }
+  state.inFlight = Math.max(0, state.inFlight - 1);
+}
+
+function rejectWaiters(state: RpcRunState, error: Error): void {
+  for (const waiter of state.waiters.splice(0)) {
+    clearTimeout(waiter.timeout);
+    waiter.reject(error);
+  }
+}
+
+function sandboxUsage(state: RpcRunState): SandboxUsage {
+  return {
+    maxCalls: MAX_HOST_RPC_CALLS,
+    callsUsed: MAX_HOST_RPC_CALLS - state.remainingCalls,
+    callsRemaining: state.remainingCalls,
+    peakInFlight: state.peakInFlight,
+    queuedCalls: state.queuedCalls
+  };
 }
 
 function rpcEnvelopeError(error: string | JsonObject): Json {
@@ -261,7 +348,8 @@ function validateRpcRequest(value: unknown): value is HostRpcRequest {
     && request.namespace === "oci"
     && (request.operation === "invoke"
       || request.operation === "config"
-      || request.operation === "discover")
+      || request.operation === "discover"
+      || request.operation === "runtime")
     && !!request.payload
     && typeof request.payload === "object"
     && !Array.isArray(request.payload);
@@ -297,6 +385,17 @@ function normalizeTimeoutMs(timeoutSeconds: number | undefined): number {
   }
   const clamped = Math.min(MAX_TIMEOUT_SECONDS, Math.max(MIN_TIMEOUT_SECONDS, raw));
   return Math.ceil(clamped * 1000);
+}
+
+function normalizeSleepMs(milliseconds: unknown): number {
+  if (typeof milliseconds !== "number" || !Number.isFinite(milliseconds) || milliseconds < 0) {
+    throw new Error("sleep duration must be a non-negative finite number");
+  }
+  return Math.min(MAX_SLEEP_MS, Math.ceil(milliseconds));
+}
+
+function delay(milliseconds: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
 function isTimeoutError(error: unknown): boolean {

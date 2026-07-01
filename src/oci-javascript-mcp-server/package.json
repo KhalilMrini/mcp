@@ -21,6 +21,9 @@
   },
   "files": [
     "src/",
+    "catalog/",
+    "scripts/",
+    "test/fixtures/",
     "README.md",
     "LICENSE.txt"
   ],
@@ -30,6 +33,9 @@
   "scripts": {
     "start": "node --no-node-snapshot --experimental-strip-types src/server.ts",
     "test": "node --no-node-snapshot --experimental-strip-types --test test/*.test.ts",
+    "test:coverage": "node --no-node-snapshot --experimental-strip-types --test --experimental-test-coverage --test-coverage-lines=90 test/*.test.ts",
+    "catalog:build": "node --no-node-snapshot --experimental-strip-types scripts/build-operation-catalog.ts",
+    "catalog:build-query-fixtures": "node --no-node-snapshot --experimental-strip-types scripts/build-operation-query-fixtures.ts",
     "check": "tsc --noEmit",
     "packcheck": "npm --cache \"${TMPDIR:-/tmp}/oci-javascript-mcp-server-npm-cache\" pack --dry-run --json > /dev/null",
     "ci": "npm test && npm run check && npm run packcheck",
@@ -38,8 +44,8 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "isolated-vm": "^7.0.0",
-    "oci-common": "^2.132.0",
-    "oci-sdk": "^2.132.0",
+    "oci-common": "2.132.0",
+    "oci-sdk": "2.132.0",
     "zod": "^4.4.3"
   },
   "overrides": {

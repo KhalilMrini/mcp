@@ -53,6 +53,7 @@ test("host RPC config returns principal from config-file user", async () => {
     userId: "ocid1.user.oc1..example",
     fingerprint: "aa:bb:cc",
     region: "us-ashburn-1",
+    homeRegion: null,
     principal: {
       type: "user",
       id: "ocid1.user.oc1..example"
@@ -117,6 +118,7 @@ test("host RPC config derives only principal id from session token", async () =>
     userId: "ocid1.user.oc1..sessionuser",
     fingerprint: "aa:bb:cc",
     region: "us-ashburn-1",
+    homeRegion: null,
     principal: {
       type: "user",
       id: "ocid1.user.oc1..sessionuser"
@@ -283,6 +285,139 @@ test("host RPC applies trusted deadline context to OCI client configuration", as
   };
   assert.equal(constructorCall.constructor.clientConfiguration.circuitBreaker instanceof CircuitBreaker, true);
   assert.equal(constructorCall.constructor.clientConfiguration.httpOptions, undefined);
+});
+
+test("host RPC applies the OCI SDK default retry configuration", async () => {
+  const retryConfiguration = { marker: "default-retry" };
+  let receivedConfiguration: unknown;
+  class ComputeClient {
+    constructor(_options: unknown, configuration: unknown) {
+      receivedConfiguration = configuration;
+    }
+
+    async listInstances() {
+      return { items: [] };
+    }
+  }
+
+  const hostRpc = createOciSdkHostRpc(() => ({
+    sdk: {
+      ConfigFileAuthenticationDetailsProvider: class Provider {},
+      core: { ComputeClient }
+    },
+    common: { OciSdkDefaultRetryConfiguration: retryConfiguration }
+  }));
+  await hostRpc({
+    binding: "oracle",
+    namespace: "oci",
+    operation: "invoke",
+    payload: {
+      service: "core",
+      client: { name: "ComputeClient" },
+      operation: "listInstances",
+      request: { compartmentId: "ocid1.compartment.oc1..example" }
+    }
+  });
+
+  assert.deepEqual(receivedConfiguration, { retryConfiguration });
+});
+
+test("host RPC validates required request fields before invoking OCI", async () => {
+  let invoked = false;
+  class ComputeClient {
+    async listInstances() {
+      invoked = true;
+      return { items: [] };
+    }
+  }
+  const hostRpc = createOciSdkHostRpc(() => ({
+    sdk: {
+      ConfigFileAuthenticationDetailsProvider: class Provider {},
+      core: { ComputeClient }
+    },
+    common: {}
+  }));
+
+  await assert.rejects(
+    hostRpc({
+      binding: "oracle",
+      namespace: "oci",
+      operation: "invoke",
+      payload: {
+        service: "core",
+        client: { name: "ComputeClient" },
+        operation: "listInstances",
+        request: {}
+      }
+    }),
+    /missing required field\(s\): compartmentId.*plain JavaScript object/
+  );
+  assert.equal(invoked, false);
+});
+
+test("host RPC discovers and retries read operations in the tenancy home region", async () => {
+  const attemptedRegions: string[] = [];
+  class Provider {
+    region = "us-ashburn-1";
+
+    getTenantId() {
+      return "ocid1.tenancy.oc1..example";
+    }
+
+    getRegion() {
+      return { regionId: this.region };
+    }
+
+    setRegion(region: string) {
+      this.region = region;
+    }
+  }
+  class IdentityClient {
+    provider: Provider;
+
+    constructor(options: { authenticationDetailsProvider: Provider }) {
+      this.provider = options.authenticationDetailsProvider;
+    }
+
+    async listRegionSubscriptions() {
+      return {
+        items: [
+          { regionName: "us-ashburn-1", isHomeRegion: false },
+          { regionName: "us-phoenix-1", isHomeRegion: true }
+        ]
+      };
+    }
+
+    async listPolicies() {
+      attemptedRegions.push(this.provider.region);
+      if (this.provider.region !== "us-phoenix-1") {
+        throw new Error("Please go to your home region to execute this operations.");
+      }
+      return { items: [{ name: "policy" }] };
+    }
+  }
+  const hostRpc = createOciSdkHostRpc(() => ({
+    sdk: {
+      ConfigFileAuthenticationDetailsProvider: Provider,
+      identity: { IdentityClient }
+    },
+    common: {}
+  }));
+
+  const result = await hostRpc({
+    binding: "oracle",
+    namespace: "oci",
+    operation: "invoke",
+    payload: {
+      service: "identity",
+      client: { name: "IdentityClient" },
+      operation: "listPolicies",
+      request: { compartmentId: "ocid1.tenancy.oc1..example" }
+    }
+  });
+
+  assert.deepEqual(attemptedRegions, ["us-ashburn-1", "us-phoenix-1"]);
+  assert.deepEqual(result, { items: [{ name: "policy" }] });
 });
 
 test("host RPC rejects unsupported client options", async () => {

@@ -12,6 +12,7 @@ const __hostConsoleError = $1;
 const __hostRpc = $2;
 const __sandboxStdin = $3;
 const __ociReflectionManifest = $4 || { services: {} };
+const __hostSleep = $5;
 const __ociWireTypeKey = "__oci_wire_type";
 const __ociBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const __ociMaxDepth = 80;
@@ -43,6 +44,8 @@ const __weakSet = WeakSet;
 const __ociRpcPending = new __set();
 const __serviceProxyCache = new __map();
 const __clientProxyCache = new __map();
+const __modelProxyCache = new __map();
+const __ociOperationMetadata = new __map();
 const __ociRegionIdPattern = /^[a-z][a-z0-9-]*-[a-z0-9-]+-[0-9]+$/;
 
 function __ociWireValue(typeName, fields) {
@@ -401,7 +404,11 @@ function __ociIsObjectProtocolKey(value) {
 }
 
 function __ociIsBindingReservedKey(value) {
-  return __ociIsObjectProtocolKey(value) || value === "paginate";
+  return __ociIsObjectProtocolKey(value)
+    || value === "paginate"
+    || value === "batch"
+    || value === "runtime"
+    || value === "sleep";
 }
 
 function __ociManifestServices() {
@@ -465,6 +472,46 @@ function __ociNormalizeClientOptions(options) {
   return result;
 }
 
+function __ociModelFactory(service, model) {
+  __ociValidateName(service, "service");
+  __ociValidateName(model, "model");
+  const cacheKey = service + ".models." + model;
+  if (__modelProxyCache.has(cacheKey)) {
+    return __modelProxyCache.get(cacheKey);
+  }
+  const factory = function OciModel(fields) {
+    if (fields === undefined || fields === null) {
+      return {};
+    }
+    if (typeof fields !== "object" || __arrayIsArray(fields)) {
+      throw new __error("OCI model " + model + " fields must be a plain object");
+    }
+    return __objectAssign({}, fields);
+  };
+  __modelProxyCache.set(cacheKey, factory);
+  return factory;
+}
+
+function __ociModels(service) {
+  const cacheKey = service + ".models";
+  if (__modelProxyCache.has(cacheKey)) {
+    return __modelProxyCache.get(cacheKey);
+  }
+  const proxy = new __proxy({}, {
+    get(_target, model) {
+      if (typeof model !== "string" || model.startsWith("_") || __ociIsObjectProtocolKey(model)) {
+        return undefined;
+      }
+      return __ociModelFactory(service, model);
+    },
+    set() {
+      return false;
+    }
+  });
+  __modelProxyCache.set(cacheKey, proxy);
+  return proxy;
+}
+
 function __ociClient(service, client, options) {
   __ociValidateName(service, "service");
   __ociValidateName(client, "client");
@@ -480,7 +527,7 @@ function __ociClient(service, client, options) {
         return undefined;
       }
       __ociValidateName(operation, "operation");
-      return async request => __ociRpc("invoke", {
+      const invoke = async request => __ociRpc("invoke", {
         service,
         client: __objectKeys(normalizedOptions).length > 0
           ? { name: client, options: normalizedOptions }
@@ -488,6 +535,8 @@ function __ociClient(service, client, options) {
         operation,
         request: request ?? {}
       });
+      __ociOperationMetadata.set(invoke, { client: proxy, operation });
+      return invoke;
     },
     has(_target, operation) {
       return typeof operation === "string"
@@ -596,6 +645,9 @@ function __ociService(service) {
       if (typeof client !== "string" || client.startsWith("_") || __ociIsObjectProtocolKey(client)) {
         return undefined;
       }
+      if (client === "models") {
+        return __ociModels(service);
+      }
       __ociValidateName(client, "client");
       return __ociClientFactory(service, client);
     },
@@ -633,9 +685,137 @@ function __ociService(service) {
   return proxy;
 }
 
+function __ociCollectionItems(response, bodyKey) {
+  if (!response || typeof response !== "object") {
+    return [];
+  }
+  if (__arrayIsArray(response.items)) {
+    return response.items;
+  }
+  if (bodyKey && response[bodyKey]) {
+    const body = response[bodyKey];
+    if (__arrayIsArray(body)) {
+      return body;
+    }
+    if (body && __arrayIsArray(body.items)) {
+      return body.items;
+    }
+  }
+  for (const value of __objectEntries(response).map(entry => entry[1])) {
+    if (value && typeof value === "object" && __arrayIsArray(value.items)) {
+      return value.items;
+    }
+  }
+  return [];
+}
+
+function __ociErrorSummary(error) {
+  return {
+    message: error && error.message ? error.message : __string(error),
+    code: error && error.code ? error.code : null,
+    statusCode: error && error.statusCode ? error.statusCode : null
+  };
+}
+
+async function __ociPaginate(client, operation, request, options) {
+  if (!client || typeof client !== "object") {
+    throw new __error("paginate client must be an OCI client");
+  }
+  let invoke;
+  if (typeof operation === "string") {
+    __ociValidateName(operation, "operation");
+    invoke = client[operation];
+  } else if (typeof operation === "function") {
+    const metadata = __ociOperationMetadata.get(operation);
+    if (!metadata || metadata.client !== client) {
+      throw new __error("paginate operation must come from the supplied OCI client");
+    }
+    invoke = operation;
+  } else {
+    throw new __error("paginate operation must be an operation name or OCI client method");
+  }
+  const baseRequest = request && typeof request === "object" && !__arrayIsArray(request)
+    ? __objectAssign({}, request)
+    : {};
+  const settings = options && typeof options === "object" && !__arrayIsArray(options) ? options : {};
+  const maxPages = Math.max(1, Math.min(1000, __number(settings.maxPages ?? 100)));
+  const maxItems = Math.max(1, Math.min(100000, __number(settings.maxItems ?? 10000)));
+  const requestedPageSize = __number(settings.pageSize ?? baseRequest.limit ?? 100);
+  const pageSize = settings.preserveLimit === true
+    ? requestedPageSize
+    : Math.max(100, requestedPageSize);
+  baseRequest.limit = Math.max(1, Math.min(1000, pageSize));
+  const items = [];
+  let page = baseRequest.page ?? null;
+  let pages = 0;
+  let error = null;
+  do {
+    try {
+      const response = await invoke(__objectAssign({}, baseRequest, page ? { page } : {}));
+      items.push(...__ociCollectionItems(response, settings.bodyKey));
+      pages += 1;
+      page = response && response.opcNextPage ? response.opcNextPage : null;
+    } catch (caught) {
+      error = __ociErrorSummary(caught);
+      break;
+    }
+  } while (page && pages < maxPages && items.length < maxItems);
+  return {
+    items: items.slice(0, maxItems),
+    pages,
+    complete: !page && !error,
+    nextPage: page,
+    error
+  };
+}
+
+async function __ociBatch(items, worker, options) {
+  if (!__arrayIsArray(items)) {
+    throw new __error("batch items must be an array");
+  }
+  if (typeof worker !== "function") {
+    throw new __error("batch worker must be a function");
+  }
+  const settings = options && typeof options === "object" && !__arrayIsArray(options) ? options : {};
+  const concurrency = Math.max(1, Math.min(16, __number(settings.concurrency ?? 4)));
+  const results = new Array(items.length);
+  let next = 0;
+  async function runWorker() {
+    while (next < items.length) {
+      const index = next++;
+      try {
+        results[index] = { ok: true, value: await worker(items[index], index) };
+      } catch (error) {
+        results[index] = {
+          ok: false,
+          error: __ociErrorSummary(error)
+        };
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, runWorker));
+  return {
+    results,
+    succeeded: results.filter(result => result && result.ok).length,
+    failed: results.filter(result => result && !result.ok).length,
+    complete: true
+  };
+}
+
+async function __ociSleep(milliseconds) {
+  await __hostSleep.apply(undefined, [milliseconds], {
+    arguments: { copy: true },
+    result: { promise: true, copy: true }
+  });
+}
+
 const __ociBindingTarget = {
   client: (service, client, options) => __ociClient(service, client, options),
-  config: async () => __ociRpc("config", {})
+  config: async () => __ociRpc("config", {}),
+  runtime: async () => __ociRpc("runtime", {}),
+  paginate: __ociPaginate,
+  batch: __ociBatch,
+  sleep: __ociSleep
 };
 
 const __ociBinding = new __proxy(__ociBindingTarget, {
@@ -688,6 +868,13 @@ const __ociBinding = new __proxy(__ociBindingTarget, {
 
 __objectDefineProperty(globalThis, "oci", {
   value: __ociBinding,
+  writable: false,
+  enumerable: true,
+  configurable: false
+});
+
+__objectDefineProperty(globalThis, "sleep", {
+  value: __ociSleep,
   writable: false,
   enumerable: true,
   configurable: false

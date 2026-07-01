@@ -20,12 +20,21 @@ export type SandboxResult = {
   stderr: string;
   exitCode: number;
   timedOut: boolean;
+  usage: SandboxUsage;
+};
+
+export type SandboxUsage = {
+  maxCalls: number;
+  callsUsed: number;
+  callsRemaining: number;
+  peakInFlight: number;
+  queuedCalls: number;
 };
 
 export type HostRpcRequest = {
   binding: "oracle";
   namespace: "oci";
-  operation: "invoke" | "config" | "discover";
+  operation: "invoke" | "config" | "discover" | "runtime";
   payload: JsonObject;
 };
 

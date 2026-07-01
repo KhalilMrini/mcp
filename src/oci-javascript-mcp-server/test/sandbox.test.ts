@@ -444,10 +444,10 @@ test("sandbox reflects OCI services clients and operations from manifest", async
   assert.equal(result.exitCode, 0);
   assert.equal(result.stderr, "");
   assert.deepEqual(result.result, {
-    services: ["client", "config", "core", "identity"],
+    services: ["client", "config", "runtime", "paginate", "batch", "sleep", "core", "identity"],
     hasCore: true,
-    hasPaginate: false,
-    paginateType: "undefined",
+    hasPaginate: true,
+    paginateType: "function",
     coreClients: ["ComputeClient", "VirtualNetworkClient"],
     computeFactoryKeys: ["getInstance", "listInstances"],
     computeClientKeys: ["getInstance", "listInstances"],
@@ -498,7 +498,7 @@ test("sandbox OCI proxies are not mistaken for promises", async () => {
   assert.equal(result.stderr, "");
   assert.equal(requests.length, 0);
   assert.deepEqual(result.result, {
-    bindingKeys: ["client", "config", "core"],
+    bindingKeys: ["client", "config", "runtime", "paginate", "batch", "sleep", "core"],
     serviceKeys: ["ComputeClient"],
     factoryKeys: ["listInstances"],
     clientKeys: ["listInstances"],
@@ -652,32 +652,194 @@ test("sandbox drains host RPC calls chained from unsettled promises", async () =
   assert.equal(hostCalls, 2);
 });
 
-test("sandbox caps concurrent host OCI RPC calls", async () => {
+test("sandbox queues concurrent host OCI RPC calls", async () => {
   let hostCalls = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
   const result = await runJavaScript(
     `
     const calls = Array.from({ length: 8 }, () =>
       oci.core.ComputeClient.listInstances({ compartmentId: "ocid1.compartment" })
     );
-    try {
-      await Promise.all(calls);
-    } catch (error) {
-      console.log(error.message);
-    }
+    await Promise.all(calls);
     `,
     {
       timeoutSeconds: 10,
       hostRpc: async () => {
         hostCalls += 1;
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
         await new Promise(resolve => setTimeout(resolve, 100));
+        inFlight -= 1;
         return { items: [] };
       }
     }
   );
 
   assert.equal(result.exitCode, 0);
-  assert.match(result.stdout, /too many concurrent OCI calls/);
-  assert.equal(hostCalls, 4);
+  assert.equal(result.stderr, "");
+  assert.equal(hostCalls, 8);
+  assert.equal(peakInFlight, 4);
+  assert.equal(result.usage.callsUsed, 8);
+  assert.equal(result.usage.peakInFlight, 4);
+  assert.equal(result.usage.queuedCalls, 4);
+});
+
+test("sandbox supports OCI model constructors as plain-object compatibility helpers", async () => {
+  const requests: HostRpcRequest[] = [];
+  const result = await runJavaScript(
+    `
+    const details = new oci.resourcesearch.models.StructuredSearchDetails({
+      query: "query all resources"
+    });
+    await oci.resourcesearch.ResourceSearchClient.searchResources({ searchDetails: details });
+    `,
+    {
+      timeoutSeconds: 10,
+      hostRpc: async request => {
+        requests.push(request);
+        return { resourceSummaryCollection: { items: [] } };
+      }
+    }
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(requests[0].payload.request, {
+    searchDetails: { query: "query all resources" }
+  });
+});
+
+test("sandbox pagination, batching, sleep, and runtime helpers are bounded", async () => {
+  const requests: HostRpcRequest[] = [];
+  const result = await runJavaScript(
+    `
+    const client = new oci.core.ComputeClient();
+    const pages = await oci.paginate(
+      client,
+      "listInstances",
+      { compartmentId: "ocid1.compartment", limit: 2 },
+      { maxPages: 3 }
+    );
+    const batch = await oci.batch([1, 2, 3], async value => {
+      if (value === 2) throw new Error("denied");
+      await sleep(1);
+      return value * 2;
+    });
+    ({ pages, batch, runtime: await oci.runtime() });
+    `,
+    {
+      timeoutSeconds: 10,
+      hostRpc: async request => {
+        requests.push(request);
+        const page = (request.payload.request as { page?: string }).page;
+        return page
+          ? { items: [{ id: "second" }], opcNextPage: null }
+          : { items: [{ id: "first" }], opcNextPage: "next" };
+      }
+    }
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(
+    requests.map(request => (request.payload.request as { limit?: number }).limit),
+    [100, 100]
+  );
+  assert.deepEqual(result.result, {
+    pages: {
+      items: [{ id: "first" }, { id: "second" }],
+      pages: 2,
+      complete: true,
+      nextPage: null,
+      error: null
+    },
+    batch: {
+      results: [
+        { ok: true, value: 2 },
+        { ok: false, error: { message: "denied", code: null, statusCode: null } },
+        { ok: true, value: 6 }
+      ],
+      succeeded: 2,
+      failed: 1,
+      complete: true
+    },
+    runtime: {
+      maxCalls: 5000,
+      callsUsed: 2,
+      callsRemaining: 4998,
+      peakInFlight: 1,
+      queuedCalls: 0
+    }
+  });
+});
+
+test("sandbox pagination returns resumable partial results after a page failure", async () => {
+  let calls = 0;
+  const result = await runJavaScript(
+    `
+    const client = new oci.core.ComputeClient();
+    await oci.paginate(client, "listInstances", { compartmentId: "ocid1.compartment" });
+    `,
+    {
+      timeoutSeconds: 10,
+      hostRpc: async () => {
+        calls += 1;
+        if (calls === 2) {
+          const error = new Error("denied");
+          Object.assign(error, { statusCode: 403, code: "NotAuthorizedOrNotFound" });
+          throw error;
+        }
+        return { items: [{ id: "first" }], opcNextPage: "resume-page" };
+      }
+    }
+  );
+
+  assert.deepEqual(result.result, {
+    items: [{ id: "first" }],
+    pages: 1,
+    complete: false,
+    nextPage: "resume-page",
+    error: {
+      message: "denied",
+      code: "NotAuthorizedOrNotFound",
+      statusCode: 403
+    }
+  });
+});
+
+test("sandbox pagination accepts an OCI client method", async () => {
+  const requests: HostRpcRequest[] = [];
+  const result = await runJavaScript(
+    `
+    const client = new oci.core.ComputeClient();
+    await oci.paginate(
+      client,
+      client.listInstances,
+      { compartmentId: "ocid1.compartment" },
+      { maxPages: 2 }
+    );
+    `,
+    {
+      timeoutSeconds: 10,
+      hostRpc: async request => {
+        requests.push(request);
+        const page = (request.payload.request as { page?: string }).page;
+        return page
+          ? { items: [{ id: "second" }], opcNextPage: null }
+          : { items: [{ id: "first" }], opcNextPage: "next" };
+      }
+    }
+  );
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(result.result, {
+    items: [{ id: "first" }, { id: "second" }],
+    pages: 2,
+    complete: true,
+    nextPage: null,
+    error: null
+  });
+  assert.equal(requests.length, 2);
 });
 
 test("sandbox rejects oversized direct host RPC requests", async () => {

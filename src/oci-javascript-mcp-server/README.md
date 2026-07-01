@@ -92,7 +92,9 @@ Local checkout:
         "<absolute path to this repo>/src/oci-javascript-mcp-server/src/server.ts"
       ],
       "env": {
-        "OCI_CONFIG_PROFILE": "<profile_name>"
+        "OCI_CONFIG_PROFILE": "<profile_name>",
+        "OCI_FIND_OPERATIONS_REGION": "<generative_ai_region>",
+        "OCI_FIND_OPERATIONS_EMBED_COMPARTMENT_ID": "<compartment_ocid>"
       }
     }
   }
@@ -119,6 +121,35 @@ The server reads OCI credentials from the host process using the standard OCI
 config file. Set `OCI_CONFIG_FILE` or `OCI_CONFIG_PROFILE` in the client
 environment when you need a non-default config path or profile.
 
+Sandbox execution is bounded and configurable. The defaults allow broad
+read-only inventory while retaining finite resource limits:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `OCI_JAVASCRIPT_MAX_HOST_RPC_CALLS` | `5000` | OCI calls allowed in one script |
+| `OCI_JAVASCRIPT_MAX_HOST_RPC_IN_FLIGHT` | `4` | Active OCI calls; excess calls wait in a bounded queue |
+| `OCI_JAVASCRIPT_MAX_HOST_RPC_QUEUED` | `10000` | Maximum queued OCI calls |
+| `OCI_JAVASCRIPT_DEFAULT_TIMEOUT_SECONDS` | `180` | Default script wall-clock deadline |
+| `OCI_JAVASCRIPT_MAX_TIMEOUT_SECONDS` | `600` | Maximum accepted script deadline |
+| `OCI_JAVASCRIPT_MAX_RETRY_ATTEMPTS` | `3` | Maximum OCI SDK attempts for retryable errors |
+| `OCI_JAVASCRIPT_MAX_RETRY_DELAY_SECONDS` | `4` | Maximum jittered retry delay |
+
+The host applies the OCI SDK default retry configuration and automatically
+retries home-region errors once in the tenancy home region when it can discover
+that region.
+
+## Validate
+
+```bash
+npm test
+npm run test:coverage
+npm run check
+npm run packcheck
+```
+
+The coverage command enforces at least 90% line coverage for loaded server
+modules.
+
 ## Tools
 
 ### `run_javascript`
@@ -130,8 +161,23 @@ perform side effects can end with a statement whose value is `undefined`; their
 structured `result` will be `null`.
 
 Treat this like normal code execution: write and run straightforward JavaScript
-first. Use `discover_oci` only after an SDK shape error or when the service,
-client, operation, or request/model shape is genuinely unclear.
+first. Use `find_oci_operations` when the natural-language task does not map
+cleanly to a known JavaScript SDK operation, `describe_oci_operation` when the
+request or model contract needs detail, and `discover_oci` for exact reflective
+inspection.
+
+The binding also provides:
+
+- `oci.paginate(client, "operationName", request, options)` or `oci.paginate(client, client.operationName, request, options)` for bounded page-token traversal. It normalizes page sizes below 100 unless `preserveLimit: true` is set and returns `{ items, pages, complete, nextPage, error }`.
+- `oci.batch(items, worker, { concurrency })` for settled, bounded parallel work. It returns `{ results, succeeded, failed, complete }`; each entry in `results` is `{ ok: true, value }` or `{ ok: false, error }`.
+- `oci.runtime()` for call-budget and queue telemetry.
+- `oci.sleep(milliseconds)` and global `sleep(milliseconds)` for bounded delays.
+
+OCI request and nested model values should be plain JavaScript objects. For
+compatibility with generated code, `new oci.<service>.models.<Model>(fields)`
+also produces the equivalent plain object. Broad scans should use `oci.batch`
+so inaccessible scopes are returned as individual failures instead of aborting
+the entire script.
 
 ```js
 const config = await oci.config();
@@ -210,6 +256,64 @@ Reflection is generated from the host's installed `oci-sdk` package and passed
 to the sandbox as plain metadata. The real SDK, credentials, signer, and network
 stack stay in the trusted host process. Only OCI API operations with SDK request
 types are callable through the bridge; local SDK helper methods are not exposed.
+
+### `find_oci_operations`
+
+Searches a versioned operation catalog and embedding matrix stored in the npm
+package. The catalog contains only operations invocable through the JavaScript
+host bridge. Results use JavaScript paths and camelCase names, for example
+`oci.core.ComputeClient.listInstances`.
+
+Document and query vectors are produced by OCI Generative AI using
+`cohere.embed-v4.0` with 1,536 float dimensions. Catalog documents use
+`SEARCH_DOCUMENT`; live queries use `SEARCH_QUERY`. The document vectors are
+generated ahead of time and committed as `catalog/operation-embeddings.f32`, so
+lookup performs cosine similarity locally and does not require a hosted vector
+database. Each live search does make one OCI Generative AI embedding request
+for its query.
+
+The embedding request uses `OCI_FIND_OPERATIONS_REGION` and
+`OCI_FIND_OPERATIONS_EMBED_COMPARTMENT_ID`. It also accepts the existing
+`REMOTE_AGENT_OCI_REGION` and compartment variables; when no compartment is
+set, the authenticated tenancy OCID is used. Authentication comes from
+`OCI_CONFIG_FILE` and `OCI_CONFIG_PROFILE` just like OCI operation execution.
+
+The catalog records its exact `oci-sdk` version. Startup rejects a version
+mismatch rather than silently rebuilding against different SDK metadata. After
+updating the pinned SDK version, regenerate and commit both catalog files:
+
+```bash
+npm run catalog:build
+npm run catalog:build-query-fixtures
+```
+
+Input:
+
+```json
+{
+  "query": "list compute instances in a compartment",
+  "top_k": 5
+}
+```
+
+### `describe_oci_operation`
+
+Returns the complete JavaScript SDK dossier for one selected operation,
+including top-level request fields, enums, nested model schemas, HTTP method and
+path, pagination fields, mutation classification, a minimal request, and an
+executable `run_javascript` example.
+
+```json
+{
+  "client_fqn": "oci.core.ComputeClient",
+  "operation": "listInstances",
+  "region": "us-phoenix-1"
+}
+```
+
+`client_fqn` keeps the established resolver field name for agent compatibility,
+but its value is a JavaScript SDK path. Python snake_case operations are not
+accepted.
 
 ### `discover_oci`
 

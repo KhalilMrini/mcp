@@ -1,0 +1,43 @@
+[
+  {
+    "query": "list compute instances in a compartment",
+    "expected": "oci.core.ComputeClient.listInstances"
+  },
+  {
+    "query": "list objects in a bucket",
+    "expected": "oci.objectstorage.ObjectStorageClient.listObjects"
+  },
+  {
+    "query": "list subscribed regions",
+    "expected": "oci.identity.IdentityClient.listRegionSubscriptions",
+    "max_rank": 2
+  },
+  {
+    "query": "search all resources in a compartment",
+    "expected": "oci.resourcesearch.ResourceSearchClient.searchResources"
+  },
+  {
+    "query": "create a virtual cloud network in a compartment",
+    "expected": "oci.core.VirtualNetworkClient.createVcn"
+  },
+  {
+    "query": "show my VCNs",
+    "expected": "oci.core.VirtualNetworkClient.listVcns"
+  },
+  {
+    "query": "get load balancer backend sets",
+    "expected": "oci.loadbalancer.LoadBalancerClient.listBackendSets"
+  },
+  {
+    "query": "create a dynamic routing gateway",
+    "expected": "oci.core.VirtualNetworkClient.createDrg"
+  },
+  {
+    "query": "list autonomous databases in a compartment",
+    "expected": "oci.database.DatabaseClient.listAutonomousDatabases"
+  },
+  {
+    "query": "List subscribed regions for my tenancy using OCI JavaScript SDK identity service in region us-ashburn-1. Need the operation that returns region subscriptions for a tenancy OCID.",
+    "expected": "oci.identity.IdentityClient.listRegionSubscriptions"
+  }
+]

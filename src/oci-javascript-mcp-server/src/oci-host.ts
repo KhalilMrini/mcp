@@ -35,6 +35,8 @@ const LIST_OPERATION_PATTERN = /^(list|search)/i;
 const SDK_CREDENTIAL_FIELD_PATTERN =
   /^(authenticationDetailsProvider|authProvider|signer|privateKey|sessionToken|securityToken)$/i;
 const MAX_DISCOVERY_MODEL_DEPTH = 2;
+const MAX_RETRY_ATTEMPTS = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_RETRY_ATTEMPTS", 3);
+const MAX_RETRY_DELAY_SECONDS = positiveIntegerEnv("OCI_JAVASCRIPT_MAX_RETRY_DELAY_SECONDS", 4);
 
 type SdkBundle = {
   sdk: Record<string, any>;
@@ -45,7 +47,10 @@ export type OciSdkLoader = () => SdkBundle;
 
 type OciClientConfiguration = {
   circuitBreaker?: unknown;
+  retryConfiguration?: unknown;
 };
+
+type HomeRegionResolver = () => Promise<string | null>;
 
 type FieldDiscovery = {
   name: string;
@@ -73,19 +78,24 @@ function additionalUserAgent(metadata: { name?: unknown; version?: unknown }): s
 }
 
 export function createOciSdkHostRpc(loadSdk: OciSdkLoader = loadDefaultSdk): HostRpcHandler {
+  let homeRegionPromise: Promise<string | null> | undefined;
+  const resolveHomeRegion: HomeRegionResolver = () => {
+    homeRegionPromise ??= discoverHomeRegion(loadSdk);
+    return homeRegionPromise;
+  };
   return async (request: HostRpcRequest, timeoutMs?: number): Promise<Json> => {
     if (request.binding !== "oracle" || request.namespace !== "oci") {
       throw new Error(`Unsupported host RPC binding ${request.binding}/${request.namespace}`);
     }
 
     if (request.operation === "config") {
-      return hostConfig(loadSdk);
+      return hostConfig(loadSdk, resolveHomeRegion);
     }
     if (request.operation === "discover") {
       return discover(loadSdk, request.payload as OciDiscoverPayload);
     }
     if (request.operation === "invoke") {
-      return invoke(loadSdk, request.payload as OciInvokePayload, timeoutMs);
+      return invoke(loadSdk, request.payload as OciInvokePayload, timeoutMs, resolveHomeRegion);
     }
 
     throw new Error(`Unsupported OCI host RPC operation ${request.operation}`);
@@ -118,14 +128,18 @@ function loadDefaultSdk(): SdkBundle {
   };
 }
 
-function hostConfig(loadSdk: OciSdkLoader): Json {
-  const provider = authenticationProvider(loadSdk);
+async function hostConfig(loadSdk: OciSdkLoader, resolveHomeRegion: HomeRegionResolver): Promise<Json> {
+  const provider = createOciAuthenticationProvider(loadSdk);
   const userId = providerUserId(provider) ?? sessionTokenSubject(provider);
+  const region = callOptional(provider, "getRegion")?.regionId
+    ?? callOptional(provider, "getRegionId")
+    ?? null;
   return toJson({
     tenancyId: callOptional(provider, "getTenantId"),
     userId,
     fingerprint: callOptional(provider, "getFingerprint"),
-    region: callOptional(provider, "getRegion")?.regionId ?? callOptional(provider, "getRegionId") ?? null,
+    region,
+    homeRegion: await resolveHomeRegion(),
     principal: userId ? {
       type: userId.startsWith("ocid1.user.") ? "user" : "unknown",
       id: userId
@@ -165,7 +179,9 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
 async function invoke(
   loadSdk: OciSdkLoader,
   payload: OciInvokePayload,
-  timeoutMs?: number
+  timeoutMs: number | undefined,
+  resolveHomeRegion: HomeRegionResolver,
+  allowHomeRegionRetry = true
 ): Promise<Json> {
   validateIdentifier(payload.service, "service");
   validateClientPayload(payload.client);
@@ -191,7 +207,9 @@ async function invoke(
     ));
   }
 
-  const provider = authenticationProvider(loadSdk);
+  validateRequestAgainstSdkShape(payload.service, payload.operation, payload.request ?? {});
+
+  const provider = createOciAuthenticationProvider(loadSdk);
   applyClientOptions(provider, payload.client.options);
   const clientConfiguration = createClientConfiguration(common, timeoutMs);
   const client = new ClientClass({
@@ -217,11 +235,67 @@ async function invoke(
       throw new Error(tooLargeMessage(payload, encodedBytes));
     }
     return encoded;
+  } catch (error) {
+    if (allowHomeRegionRetry && isHomeRegionError(error)) {
+      const homeRegion = await resolveHomeRegion();
+      if (homeRegion && homeRegion !== payload.client.options?.region) {
+        return invoke(
+          loadSdk,
+          withClientRegion(payload, homeRegion),
+          timeoutMs,
+          resolveHomeRegion,
+          false
+        );
+      }
+    }
+    throw error;
   } finally {
     if (typeof client.close === "function") {
       client.close();
     }
   }
+}
+
+function validateRequestAgainstSdkShape(
+  service: string,
+  operation: string,
+  request: JsonObject
+): void {
+  const shape = discoverOperationShape(service, operation);
+  const fields = shape?.requestFields;
+  if (!Array.isArray(fields)) {
+    return;
+  }
+  const missing = fields
+    .filter(field => field.required && request[field.name] === undefined)
+    .map(field => field.name);
+  if (missing.length === 0) {
+    return;
+  }
+  const example = shape?.exampleRequest ?? {};
+  throw new Error(
+    `Invalid ${shape?.requestType ?? `${operation} request`}: missing required field(s): `
+    + `${missing.join(", ")}. Pass a plain JavaScript object. Example: ${JSON.stringify(example)}`
+  );
+}
+
+function isHomeRegionError(error: unknown): boolean {
+  return /home region to execute|must be performed in the home region|home[- ]region/i.test(
+    error instanceof Error ? error.message : String(error)
+  );
+}
+
+function withClientRegion(payload: OciInvokePayload, region: string): OciInvokePayload {
+  return {
+    ...payload,
+    client: {
+      ...payload.client,
+      options: {
+        ...payload.client.options,
+        region
+      }
+    }
+  };
 }
 
 function discover(loadSdk: OciSdkLoader, payload: OciDiscoverPayload): Json {
@@ -555,7 +629,7 @@ function kebabCase(value: string): string {
     .toLowerCase();
 }
 
-function authenticationProvider(loadSdk: OciSdkLoader): any {
+export function createOciAuthenticationProvider(loadSdk: OciSdkLoader = loadDefaultSdk): any {
   const { sdk, common } = loadSdk();
   const configFile = process.env.OCI_CONFIG_FILE
     ? resolve(process.env.OCI_CONFIG_FILE)
@@ -573,6 +647,40 @@ function authenticationProvider(loadSdk: OciSdkLoader): any {
     throw new Error("OCI JavaScript SDK authentication provider is unavailable");
   }
   return new Provider(configFile, profile);
+}
+
+async function discoverHomeRegion(loadSdk: OciSdkLoader): Promise<string | null> {
+  let client: any;
+  try {
+    const { sdk } = loadSdk();
+    const IdentityClient = sdk.identity?.IdentityClient;
+    if (typeof IdentityClient !== "function") {
+      return null;
+    }
+    const provider = createOciAuthenticationProvider(loadSdk);
+    const tenancyId = callOptional(provider, "getTenantId");
+    if (typeof tenancyId !== "string" || !tenancyId) {
+      return null;
+    }
+    client = new IdentityClient({
+      authenticationDetailsProvider: provider,
+      additionalUserAgent: ADDITIONAL_USER_AGENT
+    });
+    const response = await client.listRegionSubscriptions({ tenancyId });
+    const subscriptions = Array.isArray(response?.items)
+      ? response.items
+      : Array.isArray(response?.regionSubscriptions)
+        ? response.regionSubscriptions
+        : [];
+    const home = subscriptions.find((subscription: any) => subscription?.isHomeRegion === true);
+    return firstNonEmptyString(home?.regionName, home?.name);
+  } catch {
+    return null;
+  } finally {
+    if (typeof client?.close === "function") {
+      client.close();
+    }
+  }
 }
 
 function readProfile(configFile: string, profile: string): Record<string, string> {
@@ -694,6 +802,20 @@ function createClientConfiguration(
     configuration.circuitBreaker = new common.CircuitBreaker({
       timeout: Math.max(1, Math.ceil(timeout))
     });
+  }
+  if (common.OciSdkDefaultRetryConfiguration) {
+    const retryConfiguration = { ...common.OciSdkDefaultRetryConfiguration };
+    if (typeof common.MaxAttemptsTerminationStrategy === "function") {
+      retryConfiguration.terminationStrategy = new common.MaxAttemptsTerminationStrategy(
+        MAX_RETRY_ATTEMPTS
+      );
+    }
+    if (typeof common.ExponentialBackoffDelayStrategyWithJitter === "function") {
+      retryConfiguration.delayStrategy = new common.ExponentialBackoffDelayStrategyWithJitter(
+        MAX_RETRY_DELAY_SECONDS
+      );
+    }
+    configuration.retryConfiguration = retryConfiguration;
   }
   return Object.keys(configuration).length > 0 ? configuration : undefined;
 }
